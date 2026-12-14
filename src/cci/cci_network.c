@@ -137,6 +137,8 @@ static int net_cancel_request_wo_local_port (unsigned char *ip_addr, int port, i
 static int net_status_request (unsigned char *ip_addr, int port, int cas_pid, char *sessionid, int timeout_msec);
 static int net_status_recv_stream (SOCKET sock_fd, char *buf, int size, int timeout);
 
+static int ssl_name_db (T_CON_HANDLE * con_handle, unsigned char *ip_addr, int port, char *db_name, int timeout_msec,
+			int *reply);
 static int ssl_session_init (T_CON_HANDLE * con_handle, SOCKET sock_fd, const char *hostname, int timeout_msec,
 			     T_CCI_ERROR * err_buf);
 static void set_socket_io_timeout (SOCKET sock_fd, int timeout_msec);
@@ -183,6 +185,7 @@ net_connect_srv (T_CON_HANDLE * con_handle, int host_id, T_CCI_ERROR * err_buf, 
   int port;
   int body_len;
   T_BROKER_VERSION broker_ver;
+  bool ssl_error_follows = false;
 
   init_msg_header (&msg_header);
 
@@ -200,6 +203,10 @@ net_connect_srv (T_CON_HANDLE * con_handle, int host_id, T_CCI_ERROR * err_buf, 
   client_info[SRV_CON_MSG_IDX_CLIENT_TYPE] = cci_client_type;
   client_info[SRV_CON_MSG_IDX_PROTO_VERSION] = CAS_PROTO_PACK_CURRENT_NET_VER;
   client_info[SRV_CON_MSG_IDX_FUNCTION_FLAG] = BROKER_RENEWED_ERROR_CODE | BROKER_SUPPORT_HOLDABLE_RESULT;
+  if (con_handle->useSSL == USESSL)
+    {
+      client_info[SRV_CON_MSG_IDX_FUNCTION_FLAG] |= BROKER_SSL_DBNAME_BEFORE_TLS;
+    }
   client_info[SRV_CON_MSG_IDX_RESERVED2] = 0;
 
   info = db_info;
@@ -289,6 +296,21 @@ net_connect_srv (T_CON_HANDLE * con_handle, int host_id, T_CCI_ERROR * err_buf, 
     }
 
   err_code = ntohl (err_code);
+  if (con_handle->useSSL == USESSL && err_code == SRV_CON_SSL_DBNAME_REQUEST)
+    {
+      ret_value = ssl_name_db (con_handle, ip_addr, port, db_info, login_timeout, &err_code);
+      if (ret_value < 0)
+	{
+	  err_code = ret_value;
+	  goto connect_srv_error;
+	}
+      if (err_code == SRV_CON_SSL_ERROR_FOLLOWS)
+	{
+	  /* the connect reply below carries the error, in cleartext */
+	  ssl_error_follows = true;
+	  err_code = 0;
+	}
+    }
   if (err_code < 0)
     {
       /* in here, all errors are sent by only a broker the error greater than -10000 is sent by old broker */
@@ -312,7 +334,7 @@ net_connect_srv (T_CON_HANDLE * con_handle, int host_id, T_CCI_ERROR * err_buf, 
 	}
     }
   con_handle->sock_fd = srv_sock_fd;
-  if (con_handle->useSSL == USESSL)
+  if (con_handle->useSSL == USESSL && !ssl_error_follows)
     {
       ret_value = ssl_session_init (con_handle, srv_sock_fd, hostname, login_timeout, err_buf);
       if (ret_value < 0)
@@ -322,7 +344,7 @@ net_connect_srv (T_CON_HANDLE * con_handle, int host_id, T_CCI_ERROR * err_buf, 
 	}
     }
 
-  if (net_send_stream (con_handle, db_info, SRV_CON_DB_INFO_SIZE) < 0)
+  if (!ssl_error_follows && net_send_stream (con_handle, db_info, SRV_CON_DB_INFO_SIZE) < 0)
     {
       err_code = CCI_ER_COMMUNICATION;
       goto connect_srv_error;
@@ -1111,6 +1133,10 @@ net_check_broker_alive (unsigned char *ip_addr, int port, int timeout_msec, char
   client_info[SRV_CON_MSG_IDX_CLIENT_TYPE] = cci_client_type;
   client_info[SRV_CON_MSG_IDX_PROTO_VERSION] = CAS_PROTO_PACK_CURRENT_NET_VER;
   client_info[SRV_CON_MSG_IDX_FUNCTION_FLAG] = BROKER_RENEWED_ERROR_CODE;
+  if (con_handle->useSSL == USESSL)
+    {
+      client_info[SRV_CON_MSG_IDX_FUNCTION_FLAG] |= BROKER_SSL_DBNAME_BEFORE_TLS;
+    }
   client_info[SRV_CON_MSG_IDX_RESERVED2] = 0;
 
   snprintf (db_name, SRV_CON_DBNAME_SIZE, HEALTH_CHECK_DUMMY_DB);
@@ -1146,7 +1172,15 @@ net_check_broker_alive (unsigned char *ip_addr, int port, int timeout_msec, char
     }
 
   err_code = ntohl (err_code);
-  if (err_code < 0)
+  if (con_handle->useSSL == USESSL && err_code == SRV_CON_SSL_DBNAME_REQUEST)
+    {
+      if (ssl_name_db (con_handle, ip_addr, port, db_info, timeout_msec, &err_code) < 0)
+	{
+	  goto finish_health_check;
+	}
+    }
+  /* SRV_CON_SSL_ERROR_FOLLOWS: no server took the check, as an error code says where the ack is read */
+  if (err_code < 0 || err_code == SRV_CON_SSL_ERROR_FOLLOWS)
     {
       goto finish_health_check;
     }
@@ -1634,6 +1668,30 @@ connect_retry:
 
   *ret_sock = sock_fd;
   return CCI_ER_NO_ERROR;
+}
+
+/*
+ * ssl_name_db - the database name, in cleartext before TLS, for a broker that asked for it
+ *   (SRV_CON_SSL_DBNAME_REQUEST): db_name is the SRV_CON_DBNAME_SIZE-byte name field of the db_info packet, and
+ *   *reply gets the broker's next reply in its place: 0 (TLS starts), SRV_CON_SSL_ERROR_FOLLOWS or an error code.
+ *   return: 0, or an error code when the name was not sent or no reply came
+ */
+static int
+ssl_name_db (T_CON_HANDLE * con_handle, unsigned char *ip_addr, int port, char *db_name, int timeout_msec, int *reply)
+{
+  int ret_value;
+
+  if (net_send_stream (con_handle, db_name, SRV_CON_DBNAME_SIZE) < 0)
+    {
+      return CCI_ER_COMMUNICATION;
+    }
+  ret_value = net_recv_stream (con_handle, ip_addr, port, (char *) reply, 4, timeout_msec);
+  if (ret_value < 0)
+    {
+      return ret_value;
+    }
+  *reply = ntohl (*reply);
+  return 0;
 }
 
 /*

@@ -124,6 +124,15 @@ extern "C"
  * protocol version (PROTOCOL_V13, below), recorded at connect time.
  * NOTE: must stay in sync with the engine repository's src/broker/cas_protocol.h. */
 #define BROKER_SUPPORT_SESSION_CANCEL           0x10
+/* Set on a TLS connect: the driver names its database in cleartext before TLS when the broker asks for it with
+ * SRV_CON_SSL_DBNAME_REQUEST, so a broker in front of several databases routes the connection by the name; a broker
+ * that does not route TLS connections by name ignores the bit and acks with 0.
+ * NOTE: must stay in sync with the engine repository's src/broker/cas_protocol.h. */
+#define BROKER_SSL_DBNAME_BEFORE_TLS            0x08
+/* Broker replies where the ack is read, neither a port (at most 65535) nor an error (negative): send the name; then,
+ * after the name, a connect reply carrying an error follows in cleartext */
+#define SRV_CON_SSL_DBNAME_REQUEST              0x10000
+#define SRV_CON_SSL_ERROR_FOLLOWS               0x10001
 
 /* For backward compatibility */
 #define BROKER_INFO_MAJOR_VERSION               (BROKER_INFO_PROTO_VERSION)
