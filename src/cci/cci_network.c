@@ -694,6 +694,7 @@ net_send_msg (T_CON_HANDLE * con_handle, char *msg, int size)
     }
   if (err < 0)
     {
+      hm_stream_lost (con_handle);
       return CCI_ER_COMMUNICATION;
     }
 
@@ -712,6 +713,7 @@ net_send_msg (T_CON_HANDLE * con_handle, char *msg, int size)
     }
   if (err < 0)
     {
+      hm_stream_lost (con_handle);
       return CCI_ER_COMMUNICATION;
     }
 
@@ -801,6 +803,7 @@ net_recv_msg_timeout (T_CON_HANDLE * con_handle, char **msg, int *msg_size, T_CC
   if (con_handle->cas_info[CAS_INFO_STATUS] == CAS_INFO_STATUS_INACTIVE)
     {
       con_handle->con_status = CCI_CON_STATUS_OUT_TRAN;
+      hm_stream_handle_clear (con_handle);
     }
   else
     {
@@ -900,6 +903,7 @@ error_return:
   hm_ssl_free (con_handle);
   CLOSE_SOCKET (con_handle->sock_fd);
   con_handle->sock_fd = INVALID_SOCKET;
+  hm_stream_lost (con_handle);
   return result_code;
 }
 
